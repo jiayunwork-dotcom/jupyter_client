@@ -191,9 +191,11 @@ class TestKernelManager:
                 "control_port",
                 "key",
                 "signature_scheme",
+                "buffer_auth",
             ]
         )
         assert keys == expected
+        assert cinfo["buffer_auth"] is False
 
     @pytest.mark.skipif(sys.platform == "win32", reason="Windows doesn't support signals")
     async def test_signal_kernel_subprocesses(self, install_kernel, jp_start_kernel):
@@ -443,9 +445,11 @@ class TestAsyncKernelManager:
                 "control_port",
                 "key",
                 "signature_scheme",
+                "buffer_auth",
             ]
         )
         assert keys == expected
+        assert cinfo["buffer_auth"] is False
 
     @pytest.mark.timeout(60)
     @pytest.mark.skipif(sys.platform == "win32", reason="Windows doesn't support signals")

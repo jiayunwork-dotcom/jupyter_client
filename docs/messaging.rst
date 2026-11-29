@@ -354,6 +354,27 @@ After the serialized dicts are zero to many raw data buffers,
 which can be used by message types that support binary data,
 which can be used in custom messages, such as comms and extensions to the protocol.
 
+.. note::
+
+    By default the buffers are not covered by the HMAC signature, for
+    backwards compatibility with the wire format described above. A
+    :class:`~jupyter_client.session.Session` can be created with
+    ``buffer_auth=True`` to opt in to authenticated buffers; this requires a
+    non-empty ``key`` and can be propagated through connection files via the
+    boolean ``buffer_auth`` field.
+
+    When ``buffer_auth`` is enabled, the signature binds the four serialized
+    fields *and* every buffer. Each signed part is fed to the HMAC as an
+    ASCII decimal length, a colon and the part's bytes, and the buffer count
+    is signed ahead of the buffers, so the bytes, boundaries and order of the
+    buffers — including empty buffers — are all authenticated. The routing
+    identities before the ``<IDS|MSG>`` delimiter are not part of the signature
+    and may be replaced in transit. Because the framing differs from the legacy
+    signature, a buffer-authenticating session rejects messages signed with the
+    legacy scheme (and vice versa), even messages without buffers. Replayed
+    messages are rejected via the digest history, and the buffer bytes handed to
+    the application are the exact bytes that were verified.
+
 
 Python API
 ==========

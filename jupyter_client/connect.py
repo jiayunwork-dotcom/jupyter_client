@@ -32,8 +32,8 @@ if TYPE_CHECKING:
 
     from .session import Session
 
-# Define custom type for kernel connection info
-KernelConnectionInfo = dict[str, Union[int, str, bytes]]
+# Define custom type for connection info
+KernelConnectionInfo = dict[str, Union[int, str, bytes, bool]]
 
 
 def write_connection_file(
@@ -48,6 +48,7 @@ def write_connection_file(
     transport: str = "tcp",
     signature_scheme: str = "hmac-sha256",
     kernel_name: str = "",
+    buffer_auth: bool = False,
     **kwargs: Any,
 ) -> tuple[str, KernelConnectionInfo]:
     """Generates a JSON config file, including the selection of random ports.
@@ -89,6 +90,10 @@ def write_connection_file(
 
     kernel_name : str, optional
         The name of the kernel currently connected to.
+
+    buffer_auth : bool, optional
+        Whether binary message buffers are included in the HMAC signature.
+        Defaults to False, preserving the legacy wire format.
     """
     if not ip:
         ip = localhost()
@@ -149,6 +154,9 @@ def write_connection_file(
     cfg["transport"] = transport
     cfg["signature_scheme"] = signature_scheme
     cfg["kernel_name"] = kernel_name
+    # only record the field when enabled, so legacy connection files are unchanged
+    if buffer_auth:
+        cfg["buffer_auth"] = True
     cfg.update(kwargs)
 
     # Only ever write this file as user read/writeable
@@ -424,6 +432,7 @@ class ConnectionFileMixin(LoggingConfigurable):
                 {
                     "signature_scheme": self.session.signature_scheme,
                     "key": self.session.key,
+                    "buffer_auth": self.session.buffer_auth,
                 }
             )
         return info
@@ -510,6 +519,7 @@ class ConnectionFileMixin(LoggingConfigurable):
             control_port=self.control_port,
             signature_scheme=self.session.signature_scheme,
             kernel_name=self.kernel_name,
+            buffer_auth=self.session.buffer_auth,
             **kwargs,
         )
         # write_connection_file also sets default ports:
@@ -565,6 +575,8 @@ class ConnectionFileMixin(LoggingConfigurable):
             self.session.key = key
         if "signature_scheme" in info:
             self.session.signature_scheme = info["signature_scheme"]
+        # a missing buffer_auth field is equivalent to False
+        self.session.buffer_auth = bool(info.get("buffer_auth", False))
 
     def _reconcile_connection_info(self, info: KernelConnectionInfo) -> None:
         """Reconciles the connection information returned from the Provisioner.
@@ -628,7 +640,10 @@ class ConnectionFileMixin(LoggingConfigurable):
             "signature_scheme",
         ]
 
-        return all(conn1.get(key) == conn2.get(key) for key in pertinent_keys)
+        if not all(conn1.get(key) == conn2.get(key) for key in pertinent_keys):
+            return False
+        # a missing buffer_auth field is equivalent to False
+        return bool(conn1.get("buffer_auth", False)) == bool(conn2.get("buffer_auth", False))
 
     # --------------------------------------------------------------------------
     # Creating connected sockets

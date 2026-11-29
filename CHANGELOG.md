@@ -2,6 +2,19 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## Unreleased
+
+### Enhancements made
+
+- Add optional `Session(buffer_auth=True)` to include the binary message
+  buffers in the HMAC signature. When enabled (which requires a non-empty
+  key), the signature binds the four serialized fields together with each
+  buffer's bytes, length and order, including empty buffers; legacy-format
+  messages are rejected. The setting is propagated through connection files
+  via the new boolean `buffer_auth` field, which defaults to false and keeps
+  the previous wire behavior when absent. Replay protection now uses an
+  atomic check so concurrent receptions of one message succeed at most once.
+
 ## 8.8.0
 
 ([Full Changelog](https://github.com/jupyter/jupyter_client/compare/v8.7.0...523294fc6cb9be685fa25129067a06348edaaab6))

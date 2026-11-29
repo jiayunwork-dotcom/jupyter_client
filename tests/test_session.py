@@ -518,6 +518,350 @@ class TestSession:
         assert digest not in s2.digest_history
 
 
+@pytest.fixture()
+def buffer_session():
+    return ss.Session(buffer_auth=True, key=b"secret-key")
+
+
+class TestBufferAuth:
+    """Tests for Session buffer authentication (buffer_auth=True)."""
+
+    def test_requires_key(self):
+        with pytest.raises(ValueError):
+            ss.Session(buffer_auth=True, key=b"")
+
+    def test_requires_key_when_enabled_after_construction(self):
+        session = ss.Session(key=b"secret-key")
+        session.buffer_auth = True
+        with pytest.raises(ValueError):
+            session.key = b""
+        # still enabled and usable with a key again
+        session.key = b"another-key"
+        assert session.buffer_auth is True
+
+    def test_trait_default(self):
+        session = ss.Session()
+        assert session.buffer_auth is False
+
+    def test_serialize_includes_buffers(self, buffer_session):
+        msg = buffer_session.msg("execute", content=dict(a=10))
+        frames = buffer_session.serialize(msg, ident=b"foo", buffers=[b"bar", b""])
+        idents, rest = buffer_session.feed_identities(frames)
+        assert idents == [b"foo"]
+        # HMAC + 4 fields + 2 buffers (empty buffer counts as a frame)
+        assert len(rest) == 7
+        new_msg = buffer_session.deserialize(rest)
+        assert new_msg["buffers"] == [b"bar", b""]
+
+    def test_buffers_default_to_msg_buffers(self, buffer_session):
+        msg = buffer_session.msg("execute", content=dict(a=10))
+        msg["buffers"] = [b"from-msg"]
+        frames = buffer_session.serialize(msg)
+        _, rest = buffer_session.feed_identities(frames)
+        new_msg = buffer_session.deserialize(rest)
+        assert new_msg["buffers"] == [b"from-msg"]
+
+    def test_missing_buffers_means_empty(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.serialize(msg)
+        _, rest = buffer_session.feed_identities(frames)
+        assert len(rest) == 5
+        new_msg = buffer_session.deserialize(rest)
+        assert new_msg["buffers"] == []
+
+    def test_signature_covers_buffer_bytes(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.serialize(msg, buffers=[b"abc"])
+        _, rest = buffer_session.feed_identities(frames)
+        tampered = rest.copy()
+        tampered[5] = b"abd"
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(tampered)
+
+    def test_signature_covers_buffer_order(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.serialize(msg, buffers=[b"aaa", b"bbb"])
+        _, rest = buffer_session.feed_identities(frames)
+        swapped = [*rest[:5], rest[6], rest[5]]
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(swapped)
+
+    def test_signature_covers_buffer_boundaries(self, buffer_session):
+        # two buffers with the same concatenated bytes must not be equivalent
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.serialize(msg, buffers=[b"ab", b"cd"])
+        _, rest = buffer_session.feed_identities(frames)
+        merged = [*rest[:5], b"abcd"]
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(merged)
+
+        split = [*rest[:5], b"a", b"b", b"cd"]
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(split)
+
+    def test_empty_buffer_is_signed(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        with_empty = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b""]))[1]
+        without = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[]))[1]
+        # distinct signatures, and neither frame list verifies as the other
+        assert with_empty[0] != without[0]
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(with_empty[:5])
+        with pytest.raises(ValueError):
+            buffer_session.deserialize([*without[:5], b""])
+
+    def test_rejects_legacy_signature_even_without_buffers(self, buffer_session):
+        legacy = ss.Session(key=b"secret-key")  # buffer_auth=False
+        msg = legacy.msg("execute")
+        frames = legacy.serialize(msg)
+        _, rest = legacy.feed_identities(frames)
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(rest)
+
+    def test_legacy_session_rejects_buffer_auth_signature(self, buffer_session):
+        legacy = ss.Session(key=b"secret-key")
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.serialize(msg, buffers=[b"x"])
+        _, rest = buffer_session.feed_identities(frames)
+        with pytest.raises(ValueError):
+            legacy.deserialize(rest)
+
+    def test_rejects_unsigned_message(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b"x"]))[1]
+        frames[0] = b""
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(frames)
+
+    def test_replay_rejected(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b"x"]))[1]
+        received = buffer_session.deserialize(frames)
+        assert received["buffers"] == [b"x"]
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(frames)
+
+    def test_peek_does_not_consume_message(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b"x"]))[1]
+        peeked = buffer_session.deserialize(frames, content=False)
+        assert peeked["content"] == frames[4]
+        # full reception still succeeds after the peek
+        received = buffer_session.deserialize(frames)
+        assert received["msg_id"] == msg["msg_id"]
+        # and now a replay is rejected
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(frames)
+
+    def test_bad_signature_not_recorded(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b"x"]))[1]
+        bad = frames.copy()
+        bad[0] = b"0" * len(frames[0])
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                buffer_session.deserialize(bad)
+        # the genuine message is still accepted for the first time
+        buffer_session.deserialize(frames)
+
+    def test_unpack_failure_not_recorded(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b"x"]))[1]
+        broken = frames.copy()
+        broken[1] = b"not-packed-data"
+        # signature check fails first, so build a valid signature instead
+        broken[0] = buffer_session.sign(broken[1:5], [b"x"])
+        with pytest.raises(ValueError):
+            buffer_session.deserialize(broken)
+        # digest was not recorded, so replaying with a corrected field works
+        fixed = frames.copy()
+        buffer_session.deserialize(fixed)
+
+    def test_concurrent_reception_single_success(self, buffer_session):
+        import threading
+
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b"x"]))[1]
+        results = []
+
+        def receive():
+            try:
+                buffer_session.deserialize(frames)
+            except ValueError:
+                results.append("error")
+            else:
+                results.append("ok")
+
+        threads = [threading.Thread(target=receive) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert results.count("ok") == 1
+        assert results.count("error") == 7
+
+    def test_clone_keeps_mode_and_forks_history(self, buffer_session):
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.feed_identities(buffer_session.serialize(msg, buffers=[b"x"]))[1]
+        buffer_session.deserialize(frames)
+
+        clone = buffer_session.clone()
+        assert clone.buffer_auth is True
+        # clone inherited the history: replay rejected there too
+        with pytest.raises(ValueError):
+            clone.deserialize(frames)
+        # but its history is independent afterwards
+        other_msg = buffer_session.msg("execute")
+        other_frames = buffer_session.feed_identities(
+            buffer_session.serialize(other_msg, buffers=[b"y"])
+        )[1]
+        clone.deserialize(other_frames)
+        with pytest.raises(ValueError):
+            clone.deserialize(other_frames)
+        # original session never saw the clone's digest
+        buffer_session.deserialize(other_frames)
+
+    def test_send_roundtrip_sync(self, buffer_session):
+        ctx = zmq.Context()
+        A = ctx.socket(zmq.PAIR)
+        B = ctx.socket(zmq.PAIR)
+        A.bind("inproc://test-buffer-auth")
+        B.connect("inproc://test-buffer-auth")
+
+        msg = buffer_session.msg("execute", content=dict(a=10))
+        buffer_session.send(A, msg, ident=b"foo", buffers=[b"bar", b"baz"])
+        ident, new_msg = buffer_session.recv(B)
+        assert ident == [b"foo"]
+        assert new_msg["msg_id"] == msg["msg_id"]
+        assert new_msg["buffers"] == [b"bar", b"baz"]
+
+        A.close()
+        B.close()
+        ctx.term()
+
+    def test_send_raw_roundtrip_sync(self, buffer_session):
+        ctx = zmq.Context()
+        A = ctx.socket(zmq.PAIR)
+        B = ctx.socket(zmq.PAIR)
+        A.bind("inproc://test-buffer-auth-raw")
+        B.connect("inproc://test-buffer-auth-raw")
+
+        msg = buffer_session.msg("execute", content=dict(a=10))
+        msg_list = [
+            buffer_session.pack(msg[part])
+            for part in ["header", "parent_header", "metadata", "content"]
+        ]
+        msg_list.extend([b"raw1", b"raw2"])
+        buffer_session.send_raw(A, msg_list, ident=b"foo")
+
+        ident, new_msg = buffer_session.recv(B)
+        assert ident == [b"foo"]
+        assert new_msg["header"] == msg["header"]
+        assert new_msg["buffers"] == [b"raw1", b"raw2"]
+
+        A.close()
+        B.close()
+        ctx.term()
+
+    def test_send_raw_without_buffers(self, buffer_session):
+        ctx = zmq.Context()
+        A = ctx.socket(zmq.PAIR)
+        B = ctx.socket(zmq.PAIR)
+        A.bind("inproc://test-buffer-auth-raw-empty")
+        B.connect("inproc://test-buffer-auth-raw-empty")
+
+        msg = buffer_session.msg("execute", content=dict(a=10))
+        msg_list = [
+            buffer_session.pack(msg[part])
+            for part in ["header", "parent_header", "metadata", "content"]
+        ]
+        buffer_session.send_raw(A, msg_list, ident=b"foo")
+        ident, new_msg = buffer_session.recv(B)
+        assert ident == [b"foo"]
+        assert new_msg["buffers"] == []
+
+        A.close()
+        B.close()
+        ctx.term()
+
+    def test_mutable_buffer_signed_bytes_are_stable(self, buffer_session):
+        ctx = zmq.Context()
+        A = ctx.socket(zmq.PAIR)
+        B = ctx.socket(zmq.PAIR)
+        A.bind("inproc://test-buffer-auth-mut")
+        B.connect("inproc://test-buffer-auth-mut")
+
+        # force the zero-copy send path: largest frame exceeds the threshold
+        buffer_session.copy_threshold = 1
+        payload = bytearray(b"hello world")
+        msg = buffer_session.msg("execute")
+        buffer_session.send(A, msg, buffers=[payload])
+        # mutate the original buffer after sending: the signed/wire bytes must
+        # be unaffected and verification must succeed
+        payload[:] = b"XXXXX XXXXX"
+        _, new_msg = buffer_session.recv(B)
+        assert new_msg["buffers"] == [b"hello world"]
+
+        # same guarantee through send_raw, which accepts copy=False directly
+        payload2 = bytearray(b"raw mutable bytes")
+        raw = buffer_session.msg("execute", content=dict(a=10))
+        msg_list = [
+            buffer_session.pack(raw[part])
+            for part in ["header", "parent_header", "metadata", "content"]
+        ]
+        msg_list.append(payload2)
+        buffer_session.send_raw(A, msg_list, copy=False)
+        payload2[:] = b"*" * len(payload2)
+        _, raw_msg = buffer_session.recv(B)
+        assert raw_msg["buffers"] == [b"raw mutable bytes"]
+
+        A.close()
+        B.close()
+        ctx.term()
+
+    def test_received_buffers_keep_verified_bytes(self, buffer_session):
+        ctx = zmq.Context()
+        A = ctx.socket(zmq.PAIR)
+        B = ctx.socket(zmq.PAIR)
+        A.bind("inproc://test-buffer-auth-recv")
+        B.connect("inproc://test-buffer-auth-recv")
+
+        msg = buffer_session.msg("execute")
+        buffer_session.send(A, msg, buffers=[b"frozen bytes"])
+        raw = B.recv_multipart(copy=False)
+        _, msg_list = buffer_session.feed_identities(raw, copy=False)
+        new_msg = buffer_session.deserialize(msg_list, copy=False)
+        buf = new_msg["buffers"][0]
+        assert bytes(buf) == b"frozen bytes"
+        # delivered buffers are read-only snapshots of the verified bytes
+        with pytest.raises(TypeError):
+            buf[0] = ord("Q")
+
+        A.close()
+        B.close()
+        ctx.term()
+
+    def test_route_ident_may_be_replaced(self, buffer_session):
+        ctx = zmq.Context()
+        A = ctx.socket(zmq.PAIR)
+        B = ctx.socket(zmq.PAIR)
+        A.bind("inproc://test-buffer-auth-ident")
+        B.connect("inproc://test-buffer-auth-ident")
+
+        msg = buffer_session.msg("execute")
+        frames = buffer_session.serialize(msg, ident=b"original-ident", buffers=[b"x"])
+        # swap the routing identity before delivery
+        frames[0] = b"different-ident"
+        idents, rest = buffer_session.feed_identities(frames)
+        assert idents == [b"different-ident"]
+        new_msg = buffer_session.deserialize(rest)
+        assert new_msg["msg_id"] == msg["msg_id"]
+
+        A.close()
+        B.close()
+        ctx.term()
+
+
 def test_squash_unicode():
     assert ss.squash_unicode(dict(a="1")) == {b"a": b"1"}
     assert ss.squash_unicode(["a", 1]) == [b"a", 1]

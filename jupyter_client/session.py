@@ -22,6 +22,7 @@ import os
 import pickle
 import pprint
 import random
+import threading
 import typing as t
 import warnings
 from binascii import b2a_hex
@@ -372,6 +373,10 @@ class Session(Configurable):
     keyfile : filepath
         The file containing a key.  If this is set, `key` will be initialized
         to the contents of the file.
+    buffer_auth : bool
+        If True, the binary buffers are included in the HMAC signature.
+        This requires a non-empty `key`. See the ``buffer_auth`` trait for
+        details.
 
     """
 
@@ -462,6 +467,30 @@ class Session(Configurable):
     @observe("key")
     def _key_changed(self, change: t.Any) -> None:
         self._new_auth()
+        self._check_buffer_auth()
+
+    buffer_auth = Bool(
+        False,
+        config=True,
+        help="""Whether to include the binary message buffers in the HMAC
+        signature.
+
+        When True, the signature binds the four serialized message fields and
+        every buffer (including empty buffers), covering each buffer's bytes,
+        length and order. Requires a non-empty ``key``. Messages signed without
+        this scheme (including the previous default format) are rejected.
+        """,
+    )
+
+    @observe("buffer_auth")
+    def _buffer_auth_changed(self, change: t.Any) -> None:
+        self._check_buffer_auth()
+
+    def _check_buffer_auth(self) -> None:
+        """Ensure buffer authentication is only used with a non-empty key."""
+        if self.buffer_auth and not self.key:
+            msg = "Session.buffer_auth requires a non-empty key"
+            raise ValueError(msg)
 
     signature_scheme = Unicode(
         "hmac-sha256",
@@ -581,6 +610,9 @@ class Session(Configurable):
         self.session  # noqa
         self.pid = os.getpid()
         self._new_auth()
+        self._check_buffer_auth()
+        # lock serializing the replay-protection check in deserialize
+        self._digest_history_lock = threading.Lock()
         if not self.key:
             get_logger().warning(
                 "Message signing is disabled.  This is insecure and not recommended!"
@@ -602,6 +634,8 @@ class Session(Configurable):
         # fork digest_history
         new_session.digest_history = set()
         new_session.digest_history.update(self.digest_history)
+        # each clone maintains its own replay history and its own lock
+        new_session._digest_history_lock = threading.Lock()
         return new_session
 
     message_count = 0
@@ -678,25 +712,84 @@ class Session(Configurable):
             msg["metadata"].update(metadata)
         return msg
 
-    def sign(self, msg_list: list) -> bytes:
+    @staticmethod
+    def _update_length_prefixed(h: hmac.HMAC, data: t.Any) -> None:
+        """Feed one framed chunk to an HMAC, binding its bytes and boundary."""
+        h.update(str(len(data)).encode("ascii"))
+        h.update(b":")
+        h.update(data)
+
+    def _buffer_bytes(self, buf: t.Any) -> bytes:
+        """Return an immutable bytes snapshot of a buffer.
+
+        The returned bytes are what is both signed and handed to zmq, so the
+        wire bytes cannot diverge from the signed bytes, even when the caller
+        passes a mutable buffer or sends without copying.
+        """
+        if isinstance(buf, memoryview):
+            view = buf
+        else:
+            view = memoryview(buf)
+        if not view.contiguous:
+            msg = "Buffer objects must be contiguous."
+            raise ValueError(msg)
+        return bytes(view)
+
+    def _buffer_bytes_list(self, buffers: t.Sequence[t.Any]) -> list[bytes]:
+        """Snapshot a list of buffers, validating the buffer protocol."""
+        snapshots = []
+        for buf in buffers:
+            try:
+                snapshots.append(self._buffer_bytes(buf))
+            except TypeError as e:
+                msg = "Buffer objects must support the buffer protocol."
+                raise TypeError(msg) from e
+        return snapshots
+
+    def sign(
+        self,
+        msg_list: list,
+        buffers: t.Sequence[t.Any] | None = None,
+    ) -> bytes:
         """Sign a message with HMAC digest. If no auth, return b''.
 
         Parameters
         ----------
         msg_list : list
-            The [p_header,p_parent,p_content] part of the message list.
+            The [p_header,p_parent,p_metadata,p_content] part of the message list.
+        buffers : list, optional
+            The binary buffers following the four message fields. When
+            ``buffer_auth`` is enabled, each buffer's bytes, length and order
+            (including empty buffers) are bound to the signature alongside the
+            four fields. Ignored when ``buffer_auth`` is disabled, in which
+            case buffers are not signed (per the wire protocol spec).
         """
         if self.auth is None:
             return b""
         h = self.auth.copy()
+        if not self.buffer_auth:
+            for m in msg_list:
+                h.update(m)
+            return h.hexdigest().encode()
+
+        # Length-prefixed framing binds bytes and boundaries of every part,
+        # and the buffer count binds the number of buffers (zero included).
+        # This digest can never match a message signed with the legacy scheme,
+        # which simply concatenates the four fields.
         for m in msg_list:
-            h.update(m)
+            self._update_length_prefixed(h, m)
+        buffers = [] if buffers is None else buffers
+        h.update(str(len(buffers)).encode("ascii"))
+        h.update(b":")
+        for buf in buffers:
+            self._update_length_prefixed(h, buf)
         return h.hexdigest().encode()
 
     def serialize(
         self,
         msg: dict[str, t.Any],
         ident: list[bytes] | bytes | None = None,
+        buffers: list[bytes | memoryview[bytes]] | None = None,
     ) -> list[bytes]:
         """Serialize the message components to bytes.
 
@@ -708,6 +801,14 @@ class Session(Configurable):
         ----------
         msg : dict or Message
             The next message dict as returned by the self.msg method.
+        ident : bytes or list of bytes, optional
+            The zmq.IDENTITY routing path.
+        buffers : list, optional
+            The already-serialized buffers to append to the message. When
+            ``buffer_auth`` is enabled, these are included in the returned
+            frame list and bound to the signature. If omitted, the buffers
+            stored on ``msg`` (``msg['buffers']``) are used, and an empty
+            list is assumed if neither is present.
 
         Returns
         -------
@@ -719,6 +820,7 @@ class Session(Configurable):
 
             In this list, the ``p_*`` entities are the packed or serialized
             versions, so if JSON is used, these are utf8 encoded JSON strings.
+            When ``buffer_auth`` is disabled, no buffer frames are appended.
         """
         content = msg.get("content", {})
         if content is None:
@@ -750,10 +852,19 @@ class Session(Configurable):
             to_send.append(ident)
         to_send.append(DELIM)
 
-        signature = self.sign(real_message)
+        if self.buffer_auth:
+            if buffers is None:
+                buffers = msg.get("buffers", [])
+            # Snapshot the buffers: the signed bytes are the bytes on the wire.
+            buffer_frames = self._buffer_bytes_list(buffers)
+            signature = self.sign(real_message, buffer_frames)
+        else:
+            buffer_frames = []
+            signature = self.sign(real_message)
         to_send.append(signature)
 
         to_send.extend(real_message)
+        to_send.extend(buffer_frames)
 
         return to_send
 
@@ -853,8 +964,13 @@ class Session(Configurable):
 
         if self.adapt_version:
             msg = adapt(msg, self.adapt_version)
-        to_send = self.serialize(msg, ident)
-        to_send.extend(buffers)  # type: ignore[arg-type]
+        if self.buffer_auth:
+            # serialize signs and appends the actual buffers, so the bytes put
+            # on the wire are exactly the bytes that were signed.
+            to_send = self.serialize(msg, ident, buffers)
+        else:
+            to_send = self.serialize(msg, ident)
+            to_send.extend(buffers)  # type: ignore[arg-type]
         longest = max([len(s) for s in to_send])
         copy = longest < self.copy_threshold
 
@@ -907,9 +1023,18 @@ class Session(Configurable):
             to_send.extend(ident)
 
         to_send.append(DELIM)
-        # Don't include buffers in signature (per spec).
-        to_send.append(self.sign(msg_list[0:4]))
-        to_send.extend(msg_list)
+        if self.buffer_auth:
+            # msg_list[0:4] are the packed fields, everything after is buffers.
+            # Snapshot the buffers so signed bytes and wire bytes cannot diverge.
+            raw_buffers = msg_list[4:]
+            buffer_frames = self._buffer_bytes_list(raw_buffers)
+            to_send.append(self.sign(msg_list[0:4], buffer_frames))
+            to_send.extend(msg_list[0:4])
+            to_send.extend(buffer_frames)
+        else:
+            # Don't include buffers in signature (per spec).
+            to_send.append(self.sign(msg_list[0:4]))
+            to_send.extend(msg_list)
         if isinstance(stream, zmq.asyncio.Socket):
             stream = zmq.Socket.shadow(stream.underlying)
         stream.send_multipart(to_send, flags, copy=copy)
@@ -1042,7 +1167,9 @@ class Session(Configurable):
             p_metadata,p_content,buffer1,buffer2,...].
         content : bool (True)
             Whether to unpack the content dict (True), or leave it packed
-            (False).
+            (False). Signature verification and replay protection always run,
+            even when only peeking at the packed content, and a successful peek
+            does not consume the message in the replay history.
         copy : bool (True)
             Whether msg_list contains bytes (True) or the non-copying Message
             objects in each place (False).
@@ -1051,7 +1178,9 @@ class Session(Configurable):
         -------
         msg : dict
             The nested message dict with top-level keys [header, parent_header,
-            content, buffers].  The buffers are returned as memoryviews.
+            content, buffers].  The buffers are returned as memoryviews. When
+            ``buffer_auth`` is enabled, the buffers are snapshots of the bytes
+            that were verified against the signature.
         """
         minlen = 5
         message = {}
@@ -1062,23 +1191,74 @@ class Session(Configurable):
             msg_list = t.cast(t.List[bytes], msg_list)
             msg_list = msg_list_beginning + msg_list[minlen:]
         msg_list = t.cast(t.List[bytes], msg_list)
+        if not len(msg_list) >= minlen:
+            msg = "malformed message, must have at least %i elements" % minlen
+            raise ValueError(msg)
+
         if self.auth is not None:
             signature = msg_list[0]
             if not signature:
                 msg = "Unsigned Message"
                 raise ValueError(msg)
-            if signature in self.digest_history:
-                raise ValueError("Duplicate Signature: %r" % signature)
-            if content:
-                # Only store signature if we are unpacking content, don't store if just peeking.
-                self._add_digest(signature)
-            check = self.sign(msg_list[1:5])
+            raw_buffers = msg_list[5:]
+            buffer_frames: list[bytes] = []
+            if self.buffer_auth:
+                # Verify against snapshots of the received buffer frames. The
+                # same snapshots are handed to the application below, so the
+                # delivered bytes are guaranteed to be the verified bytes.
+                buffer_frames = [bytes(memoryview(b)) for b in raw_buffers]
+                check = self.sign(msg_list[1:5], buffer_frames)
+            else:
+                check = self.sign(msg_list[1:5])
             if not compare_digest(signature, check):
+                # Bad signature, including legacy-format messages received by
+                # a buffer_auth session, is rejected before any unpacking and
+                # is not recorded in the replay history.
                 msg = "Invalid Signature: %r" % signature
                 raise ValueError(msg)
-        if not len(msg_list) >= minlen:
-            msg = "malformed message, must have at least %i elements" % minlen
-            raise TypeError(msg)
+
+            # Signature is valid; claim the digest for replay protection.
+            # The lock makes the check-and-add atomic across concurrent
+            # receptions of the same message. If unpacking or protocol
+            # adaptation fails afterwards, the claim is rolled back so failed
+            # messages never pollute the replay history.
+            claimed = False
+            with self._digest_history_lock:
+                if signature in self.digest_history:
+                    msg = "Duplicate Signature: %r" % signature
+                    raise ValueError(msg)
+                if content and self.digest_history_size != 0:
+                    # Only record full receptions, never content=False peeks.
+                    self._add_digest(signature)
+                    claimed = True
+            try:
+                header = self.unpack(msg_list[1])
+                message["header"] = extract_dates(header)
+                message["msg_id"] = header["msg_id"]
+                message["msg_type"] = header["msg_type"]
+                message["parent_header"] = extract_dates(self.unpack(msg_list[2]))
+                message["metadata"] = self.unpack(msg_list[3])
+                if content:
+                    message["content"] = self.unpack(msg_list[4])
+                else:
+                    message["content"] = msg_list[4]
+                if self.buffer_auth:
+                    buffers = [memoryview(b) for b in buffer_frames]
+                else:
+                    buffers = [memoryview(b) for b in raw_buffers]
+                    if buffers and buffers[0].shape is None:
+                        # force copy to workaround pyzmq #646
+                        msg_list = t.cast(t.List[zmq.Message], msg_list)
+                        buffers = [memoryview(bytes(b.bytes)) for b in msg_list[5:]]
+                message["buffers"] = buffers
+                if self.debug:
+                    pprint.pprint(message)  # noqa
+                # adapt to the current version
+                return adapt(message)
+            except BaseException:
+                if claimed:
+                    self.digest_history.discard(signature)
+                raise
         header = self.unpack(msg_list[1])
         message["header"] = extract_dates(header)
         message["msg_id"] = header["msg_id"]

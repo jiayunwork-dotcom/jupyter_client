@@ -84,6 +84,107 @@ def test_write_connection_file():
     assert info == sample_info
 
 
+def test_write_connection_file_buffer_auth():
+    with TemporaryDirectory() as d:
+        cf = os.path.join(d, "kernel-buffer-auth.json")
+        connect.write_connection_file(cf, buffer_auth=True, **sample_info)
+        with open(cf) as f:
+            info = json.load(f)
+        assert info["buffer_auth"] is True
+
+        # round-trip into a client's session
+        client = KernelClient()
+        client.load_connection_info(info)
+        assert client.session.buffer_auth is True
+
+    # default stays False and the field is omitted from the file
+    with TemporaryDirectory() as d:
+        cf = os.path.join(d, "kernel-legacy.json")
+        connect.write_connection_file(cf, **sample_info)
+        with open(cf) as f:
+            info = json.load(f)
+        assert "buffer_auth" not in info
+        client = KernelClient()
+        client.load_connection_info(info)
+        assert client.session.buffer_auth is False
+
+
+def test_load_connection_info_buffer_auth():
+    client = KernelClient()
+    info = {
+        "control_port": 53702,
+        "hb_port": 53705,
+        "iopub_port": 53703,
+        "ip": "0.0.0.0",  # noqa
+        "key": "secret",
+        "shell_port": 53700,
+        "signature_scheme": "hmac-sha256",
+        "stdin_port": 53701,
+        "transport": "tcp",
+        "buffer_auth": True,
+    }
+    client.load_connection_info(info)
+    assert client.session.buffer_auth is True
+
+    # missing field means False
+    info.pop("buffer_auth")
+    client.load_connection_info(info)
+    assert client.session.buffer_auth is False
+
+
+def test_get_connection_info_carries_buffer_auth():
+    client = KernelClient()
+    client.session.buffer_auth = True
+    info = client.get_connection_info()
+    assert info["buffer_auth"] is True
+
+    client.session.buffer_auth = False
+    info = client.get_connection_info()
+    assert info["buffer_auth"] is False
+
+
+def test_client_inherits_buffer_auth():
+    """KernelManager.client() must propagate buffer_auth to the client session."""
+    km = KernelManager()
+    km.session.buffer_auth = True
+    try:
+        kc = km.client()
+        assert kc.session.buffer_auth is True
+        # client gets a cloned session, not the manager's own session
+        assert kc.session is not km.session
+        # digest histories are independent
+        kc.session.digest_history.add(b"x")
+        assert b"x" not in km.session.digest_history
+
+        km.session.buffer_auth = False
+        kc2 = km.client()
+        assert kc2.session.buffer_auth is False
+    finally:
+        km.context.destroy(linger=0)
+
+
+def test_reconcile_compares_buffer_auth():
+    info = sample_info.copy()
+    info["buffer_auth"] = True
+    info_without_field = sample_info.copy()
+
+    with TemporaryDirectory() as connection_dir:
+        cf = os.path.join(connection_dir, "kernel.json")
+        _, written = connect.write_connection_file(cf, **info)
+        written["key"] = written["key"].encode()
+
+        # identical data, including buffer_auth, reconciles cleanly
+        km = KernelManager()
+        km.connection_file = cf
+        km.load_connection_info(written)
+        km._reconcile_connection_info(written)
+        assert km.session.buffer_auth is True
+
+        # False (including a missing field) is not equivalent to True
+        assert km._equal_connections(written, info_without_field) is False
+        assert km._equal_connections(info_without_field, info_without_field) is True
+
+
 def test_load_connection_file_session():
     """test load_connection_file() after"""
     session = Session()

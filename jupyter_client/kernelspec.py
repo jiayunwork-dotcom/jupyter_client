@@ -4,6 +4,7 @@
 # Distributed under the terms of the Modified BSD License.
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -12,7 +13,20 @@ import typing as t
 import warnings
 
 from jupyter_core.paths import SYSTEM_JUPYTER_PATH, jupyter_data_dir, jupyter_path
-from traitlets import Bool, CaselessStrEnum, Dict, HasTraits, List, Set, Type, Unicode, observe
+from traitlets import (
+    Any,
+    Bool,
+    CaselessStrEnum,
+    Dict,
+    HasTraits,
+    List,
+    Set,
+    Type,
+    Unicode,
+    default,
+    observe,
+    validate,
+)
 from traitlets.config import LoggingConfigurable
 
 from .provisioning import KernelProvisionerFactory as KPF  # noqa
@@ -20,6 +34,13 @@ from .provisioning import KernelProvisionerFactory as KPF  # noqa
 pjoin = os.path.join
 
 NATIVE_KERNEL_NAME = "python3"
+
+#: Name of the built-in kernel provisioner implemented by :class:`LocalProvisioner`.
+LOCAL_PROVISIONER_NAME = "local-provisioner"
+
+#: Required shape of an entry in :attr:`KernelSpecManager.verified_kernel_specs`.
+_VERIFIED_KERNEL_SPEC_KEYS = frozenset({"path", "sha256"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class KernelSpec(HasTraits):
@@ -163,6 +184,86 @@ class KernelSpecManager(LoggingConfigurable):
         By default, all installed kernels are allowed.
         """,
     )
+    verified_kernel_specs = Any(
+        config=True,
+        help="""Mapping of lowercase kernel names to the single, approved
+        ``kernel.json`` file that may provide that kernel.
+
+        Each value is a dictionary with two keys:
+
+        ``path``
+            Absolute path to the approved ``kernel.json`` file.
+        ``sha256``
+            SHA-256 digest of the file's raw bytes, as 64 lowercase
+            hexadecimal characters.
+
+        When this mapping is empty (the default), kernel discovery behaves as
+        it always has. When it is not empty, a kernel is only exposed if it has
+        an entry here, its name is in :attr:`allowed_kernelspecs` (when that is
+        set), the first ``kernel.json`` of that name found in
+        :attr:`kernel_dirs` resolves to the approved path (after symlink
+        resolution), the file's digest matches, and its contents parse into a
+        kernel spec that uses the built-in local provisioner.
+        """,
+    )
+
+    @default("verified_kernel_specs")
+    def _verified_kernel_specs_default(self) -> dict[str, t.Any]:
+        return {}
+
+    @validate("verified_kernel_specs")
+    def _validate_verified_kernel_specs(self, proposal: t.Any) -> dict[str, t.Any]:
+        """Validate the structure of a ``verified_kernel_specs`` mapping."""
+        value = proposal["value"]
+        if not isinstance(value, dict):
+            msg = "verified_kernel_specs must be a mapping of kernel names to approval entries"
+            raise ValueError(msg)
+
+        for kernel_name, entry in value.items():
+            if not isinstance(kernel_name, str) or kernel_name != kernel_name.lower():
+                msg = (
+                    f"verified_kernel_specs keys must be lowercase kernel name strings, "
+                    f"got {kernel_name!r}"
+                )
+                raise ValueError(msg)
+            if not _is_valid_kernel_name(kernel_name):
+                msg = (
+                    f"verified_kernel_specs key {kernel_name!r} is not a valid kernel name. "
+                    f"{_kernel_name_description}"
+                )
+                raise ValueError(msg)
+
+            if not isinstance(entry, dict) or frozenset(entry) != _VERIFIED_KERNEL_SPEC_KEYS:
+                msg = (
+                    f"verified_kernel_specs[{kernel_name!r}] must be a mapping with exactly "
+                    f"the keys {sorted(_VERIFIED_KERNEL_SPEC_KEYS)}, got {entry!r}"
+                )
+                raise ValueError(msg)
+
+            path = entry["path"]
+            if not isinstance(path, str) or not path:
+                msg = (
+                    f"verified_kernel_specs[{kernel_name!r}]['path'] must be a non-empty "
+                    f"string, got {path!r}"
+                )
+                raise ValueError(msg)
+            if not os.path.isabs(path):
+                msg = (
+                    f"verified_kernel_specs[{kernel_name!r}]['path'] must be an absolute "
+                    f"path, got {path!r}"
+                )
+                raise ValueError(msg)
+
+            digest = entry["sha256"]
+            if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+                msg = (
+                    f"verified_kernel_specs[{kernel_name!r}]['sha256'] must be a SHA-256 "
+                    f"digest as 64 lowercase hexadecimal characters, got {digest!r}"
+                )
+                raise ValueError(msg)
+
+        return value
+
     kernel_dirs: List[str] = List(
         help="List of kernel directories to search. Later ones take priority over earlier."
     )
@@ -228,6 +329,10 @@ class KernelSpecManager(LoggingConfigurable):
         if self.allowed_kernelspecs:
             # filter if there's an allow list
             d = {name: spec for name, spec in d.items() if name in self.allowed_kernelspecs}
+
+        if self.verified_kernel_specs:
+            # Only keep kernels that pass the configured approval checks.
+            d = {name: spec for name, spec in d.items() if self._is_verified_kernel(name)}
         return d
         # TODO: Caching?
 
@@ -272,6 +377,137 @@ class KernelSpecManager(LoggingConfigurable):
                 return RESOURCES
         return None
 
+    def _find_spec_file(self, kernel_name: str) -> str | None:
+        """Find the first ``kernel.json`` file providing ``kernel_name``.
+
+        The configured :attr:`kernel_dirs` are searched in order and the first
+        matching directory wins, mirroring :meth:`_find_spec_directory`. The
+        native ipykernel fallback is not considered because its resource
+        directory does not contain an on-disk ``kernel.json``.
+        """
+        resource_dir = None
+        for kdir in [kd for kd in self.kernel_dirs if os.path.isdir(kd)]:
+            for entry in os.listdir(kdir):
+                candidate_dir = pjoin(kdir, entry)
+                if entry.lower() == kernel_name and _is_kernel_dir(candidate_dir):
+                    resource_dir = candidate_dir
+                    break
+            if resource_dir is not None:
+                break
+
+        if resource_dir is None:
+            return None
+        return pjoin(resource_dir, "kernel.json")
+
+    def _is_verified_kernel(self, kernel_name: str) -> bool:
+        """Return whether ``kernel_name`` currently passes approval checks.
+
+        This re-reads the candidate file from disk on every call; previously
+        loaded :class:`KernelSpec` instances are never reused here.
+        """
+        try:
+            self.get_verified_kernel_spec(kernel_name)
+        except NoSuchKernel:
+            return False
+        return True
+
+    def get_verified_kernel_spec(self, kernel_name: str) -> KernelSpec:
+        """Return a freshly verified :class:`KernelSpec` for ``kernel_name``.
+
+        When :attr:`verified_kernel_specs` is empty this delegates to the
+        standard :meth:`get_kernel_spec` lookup. Otherwise the kernel must have
+        an approval entry, be permitted by :attr:`allowed_kernelspecs`, and the
+        first on-disk ``kernel.json`` of that name must:
+
+        * resolve (symlinks included) to the approved absolute path,
+        * have raw bytes whose SHA-256 digest matches the approved digest, and
+        * parse into a kernel spec that uses the built-in local provisioner.
+
+        Every check re-reads the file from disk. Any failure, including a
+        missing file, raises :exc:`NoSuchKernel`; later same-named files are
+        never consulted once the first candidate has been selected.
+        """
+        name = kernel_name.lower()
+
+        if not self.verified_kernel_specs:
+            return self.get_kernel_spec(kernel_name)
+
+        if self.allowed_kernelspecs and name not in self.allowed_kernelspecs:
+            raise NoSuchKernel(kernel_name)
+
+        approved = self.verified_kernel_specs.get(name)
+        if approved is None:
+            self.log.warning(
+                "Kernel %r has no entry in verified_kernel_specs; refusing to use it.",
+                kernel_name,
+            )
+            raise NoSuchKernel(kernel_name)
+
+        candidate = self._find_spec_file(name)
+        if candidate is None or not os.path.isfile(candidate):
+            self.log.warning("Verified kernel %r: no kernel.json file was found.", kernel_name)
+            raise NoSuchKernel(kernel_name)
+
+        try:
+            with open(candidate, "rb") as f:
+                raw = f.read()
+        except OSError:
+            self.log.warning("Verified kernel %r: could not read %s.", kernel_name, candidate)
+            raise NoSuchKernel(kernel_name) from None
+
+        if os.path.realpath(candidate) != os.path.realpath(approved["path"]):
+            self.log.warning(
+                "Verified kernel %r: selected file %s does not resolve to the approved path %s.",
+                kernel_name,
+                candidate,
+                approved["path"],
+            )
+            raise NoSuchKernel(kernel_name)
+
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != approved["sha256"]:
+            self.log.warning(
+                "Verified kernel %r: SHA-256 digest %s does not match the approved %s.",
+                kernel_name,
+                digest,
+                approved["sha256"],
+            )
+            raise NoSuchKernel(kernel_name)
+
+        try:
+            kernel_dict = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.log.warning(
+                "Verified kernel %r: %s does not contain valid JSON.",
+                kernel_name,
+                candidate,
+            )
+            raise NoSuchKernel(kernel_name) from None
+
+        resource_dir = os.path.dirname(candidate)
+        try:
+            kspec = self.kernel_spec_class(resource_dir=resource_dir, **kernel_dict)
+        except Exception:
+            self.log.warning(
+                "Verified kernel %r: %s does not define a valid kernel spec.",
+                kernel_name,
+                candidate,
+                exc_info=True,
+            )
+            raise NoSuchKernel(kernel_name) from None
+
+        provisioner_cfg = KPF.instance(parent=self.parent)._get_provisioner_config(kspec)
+        if provisioner_cfg.get("provisioner_name") != LOCAL_PROVISIONER_NAME:
+            self.log.warning(
+                "Verified kernel %r: only the built-in %r provisioner is permitted, not %r.",
+                kernel_name,
+                LOCAL_PROVISIONER_NAME,
+                provisioner_cfg.get("provisioner_name"),
+            )
+            raise NoSuchKernel(kernel_name)
+
+        return kspec
+
     def get_kernel_spec(self, kernel_name: str) -> KernelSpec:
         """Returns a :class:`KernelSpec` instance for the given kernel_name.
 
@@ -281,6 +517,9 @@ class KernelSpecManager(LoggingConfigurable):
             self.log.warning(
                 f"Kernelspec name {kernel_name} is invalid: {_kernel_name_description}"
             )
+
+        if self.verified_kernel_specs:
+            return self.get_verified_kernel_spec(kernel_name)
 
         resource_dir = self._find_spec_directory(kernel_name.lower())
         if resource_dir is None:

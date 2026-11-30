@@ -379,7 +379,7 @@ class KernelManager(ConnectionFileMixin):
         self._control_socket = None
 
     async def _async_pre_start_kernel(
-        self, **kw: t.Any
+        self, kernel_spec: kernelspec.KernelSpec | None = None, **kw: t.Any
     ) -> t.Tuple[t.List[str], t.Dict[str, t.Any]]:
         """Prepares a kernel for startup in a separate process.
 
@@ -388,12 +388,20 @@ class KernelManager(ConnectionFileMixin):
 
         Parameters
         ----------
+        kernel_spec : optional
+            A :class:`~jupyter_client.kernelspec.KernelSpec` already verified
+            against the current on-disk ``kernel.json`` for this start. When
+            given, this exact instance is used for the whole launch instead of
+            any cached spec.
         `**kw` : optional
              keyword arguments that are passed down to build the kernel_cmd
              and launching the kernel (e.g. Popen kwargs).
         """
         self.shutting_down = False
         self.kernel_id = self.kernel_id or kw.pop("kernel_id", str(uuid.uuid4()))
+        # Use the spec verified for this specific start, never a cached one.
+        if kernel_spec is not None:
+            self._kernel_spec = kernel_spec
         # save kwargs for use in restart
         # assigning Traitlets Dicts to Dict make mypy unhappy but is ok
         self._launch_args = kw.copy()
@@ -403,6 +411,10 @@ class KernelManager(ConnectionFileMixin):
                 self.kernel_spec,
                 parent=self,
             )
+        else:
+            # On restart the provisioner already exists; make sure it uses the
+            # spec that was just verified rather than the previous launch's.
+            self.provisioner.kernel_spec = self.kernel_spec
         kw = await self.provisioner.pre_launch(**kw)
         kernel_cmd = kw.pop("cmd")
         return kernel_cmd, kw
@@ -425,7 +437,9 @@ class KernelManager(ConnectionFileMixin):
     post_start_kernel = run_sync(_async_post_start_kernel)
 
     @in_pending_state
-    async def _async_start_kernel(self, **kw: t.Any) -> None:
+    async def _async_start_kernel(
+        self, kernel_spec: kernelspec.KernelSpec | None = None, **kw: t.Any
+    ) -> None:
         """Starts a kernel on this host in a separate process.
 
         If random ports (port=0) are being used, this method must be called
@@ -433,12 +447,22 @@ class KernelManager(ConnectionFileMixin):
 
         Parameters
         ----------
+        kernel_spec : optional
+            A spec already verified for this launch (used when restarting, so
+            the configuration that was approved before the old process was
+            stopped is the one that gets launched). When not given, the spec is
+            re-read from disk and verified on every start; a cached spec is
+            never substituted for this check.
         `**kw` : optional
              keyword arguments that are passed down to build the kernel_cmd
              and launching the kernel (e.g. Popen kwargs).
         """
         self._attempted_start = True
-        kernel_cmd, kw = await self._async_pre_start_kernel(**kw)
+        if kernel_spec is None:
+            # NoSuchKernel raised here happens before any process or
+            # connection file is created.
+            kernel_spec = self.kernel_spec_manager.get_verified_kernel_spec(self.kernel_name)
+        kernel_cmd, kw = await self._async_pre_start_kernel(kernel_spec=kernel_spec, **kw)
 
         # launch the kernel subprocess
         self.log.debug("Starting kernel: %s", kernel_cmd)
@@ -591,15 +615,20 @@ class KernelManager(ConnectionFileMixin):
             msg = "Cannot restart the kernel. No previous call to 'start_kernel'."
             raise RuntimeError(msg)
 
+        # Re-read and verify the kernelspec before touching the running kernel.
+        # If this fails, NoSuchKernel propagates and the existing process and
+        # connection file are left untouched.
+        kernel_spec = self.kernel_spec_manager.get_verified_kernel_spec(self.kernel_name)
+
         # Stop currently running kernel.
         await self._async_shutdown_kernel(now=now, restart=True)
 
         if newports:
             self.cleanup_random_ports()
 
-        # Start new kernel.
+        # Start new kernel using the exact spec verified above.
         self._launch_args.update(kw)
-        await self._async_start_kernel(**self._launch_args)
+        await self._async_start_kernel(kernel_spec=kernel_spec, **self._launch_args)
 
     restart_kernel = run_sync(_async_restart_kernel)
 

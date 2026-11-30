@@ -185,6 +185,78 @@ To start the terminal console or the Qt console with a specific kernel::
 The notebook offers you the available kernels in a dropdown menu from the 'New'
 button.
 
+.. _verified-kernelspecs:
+
+Pinning and verifying kernel specs
+==================================
+
+Several kernel directories can contain a kernel with the same name, and only
+the first match in the search order is normally used. To make sure that both
+the kernel offered to users and the kernel that actually starts come from one
+specific, known-good ``kernel.json``, configure
+:class:`~jupyter_client.kernelspec.KernelSpecManager` with
+``verified_kernel_specs``::
+
+    c.KernelSpecManager.verified_kernel_specs = {
+        "python3": {
+            "path": "/opt/approved/kernels/python3/kernel.json",
+            "sha256": "0123456789abcdef0123456789abcdef"
+                        "0123456789abcdef0123456789abcdef",
+        },
+    }
+
+The mapping keys are lowercase kernel names. Each value has two fields:
+
+- ``path``: the absolute path to the approved ``kernel.json`` file.
+- ``sha256``: the SHA-256 digest of the file's *raw bytes*, written as 64
+  lowercase hexadecimal characters. It can be computed with::
+
+      python -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" /opt/approved/kernels/python3/kernel.json
+
+The same mapping can be passed to the constructor::
+
+    from jupyter_client import KernelSpecManager
+
+    ksm = KernelSpecManager(
+        verified_kernel_specs={
+            "python3": {"path": path, "sha256": digest},
+        }
+    )
+
+Malformed configuration raises :class:`ValueError` when the trait is assigned.
+With the default empty mapping, kernel discovery behaves exactly as before.
+
+When the mapping is not empty, a kernel is only exposed if:
+
+1. it has an entry in ``verified_kernel_specs`` and, when
+   ``allowed_kernelspecs`` is set, its name is in that allow list;
+2. the first ``kernel.json`` of that name found in the configured kernel
+   directories resolves, after following symbolic links, to the approved
+   ``path``;
+3. the SHA-256 digest of the file's current bytes matches the approved
+   digest; and
+4. the file parses into a kernel spec that uses the built-in
+   ``local-provisioner``.
+
+A rejected first match is never replaced by another same-named file further
+down the search path. If the file is missing or any check fails, the kernel is
+omitted from
+:meth:`~jupyter_client.kernelspec.KernelSpecManager.find_kernel_specs` and
+:meth:`~jupyter_client.kernelspec.KernelSpecManager.get_all_specs`, and
+:meth:`~jupyter_client.kernelspec.KernelSpecManager.get_kernel_spec` raises
+:class:`~jupyter_client.kernelspec.NoSuchKernel`.
+
+The :class:`~jupyter_client.KernelManager` and
+:class:`~jupyter_client.AsyncKernelManager` apply the same rules to
+``start_kernel()`` and ``restart_kernel()``. The file is re-read and
+re-verified from disk for every start and restart, so a cached spec is never
+used in place of the check. On a failed start, no kernel process and no
+connection file is created. On a failed restart, the verification happens
+before the running kernel is stopped, leaving the existing process and
+connection file untouched; only the configuration verified for that operation
+is then used, including for ``{connection_file}`` and ``{resource_dir}``
+expansion and for preparing the local provisioner's environment.
+
 
 .. _packaging-kernels:
 

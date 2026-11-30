@@ -6,6 +6,16 @@
 
 ### Enhancements made
 
+- Add `KernelSpecManager.verified_kernel_specs`, an optional mapping of
+  lowercase kernel names to an approved `kernel.json` absolute path plus its
+  SHA-256 digest. When configured (non-empty), a kernel is only exposed and
+  started if it has an approval entry, passes `allowed_kernelspecs`, the first
+  same-named `kernel.json` resolves (symlinks included) to the approved path
+  with a matching digest, and parses into a spec using the built-in local
+  provisioner. Failures omit the kernel from discovery and raise
+  `NoSuchKernel`; `KernelManager`/`AsyncKernelManager` re-verify from disk on
+  every start and restart, never launching on a failed start and never stopping
+  the old kernel on a failed restart.
 - Add optional `Session(buffer_auth=True)` to include the binary message
   buffers in the HMAC signature. When enabled (which requires a non-empty
   key), the signature binds the four serialized fields together with each

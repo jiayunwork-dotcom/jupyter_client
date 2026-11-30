@@ -1,5 +1,6 @@
 """Testing utils for jupyter_client tests"""
 
+import hashlib
 import json
 import os
 import sys
@@ -36,6 +37,21 @@ def install_kernel(kernels_dir, argv=None, name="test", display_name=None):
     with open(json_file, "w") as f:
         json.dump(kernel_json, f)
     return kernel_dir
+
+
+def write_kernel_json(kernel_dir, kernel_json=None):
+    """Write a ``kernel.json`` file into ``kernel_dir`` and return its path."""
+    os.makedirs(kernel_dir, exist_ok=True)
+    json_file = pjoin(kernel_dir, "kernel.json")
+    with open(json_file, "w") as f:
+        json.dump(kernel_json or sample_kernel_json, f)
+    return json_file
+
+
+def sha256_file(path):
+    """Return the SHA-256 hex digest of a file's raw bytes."""
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 class RecordCallMixin:

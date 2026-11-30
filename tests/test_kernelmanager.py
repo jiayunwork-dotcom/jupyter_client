@@ -4,6 +4,7 @@
 # Distributed under the terms of the Modified BSD License.
 import asyncio
 import concurrent.futures
+import hashlib
 import json
 import os
 import signal
@@ -11,15 +12,17 @@ import sys
 import sysconfig
 import time
 from subprocess import PIPE
+from tempfile import TemporaryDirectory
 
 import pytest
 from jupyter_core import paths
 from traitlets.config.loader import Config
 
 from jupyter_client import AsyncKernelManager, KernelManager
+from jupyter_client.kernelspec import NoSuchKernel
 from jupyter_client.manager import _ShutdownStatus, start_new_async_kernel, start_new_kernel
 
-from .utils import AsyncKMSubclass, SyncKMSubclass
+from .utils import AsyncKMSubclass, SyncKMSubclass, sha256_file, write_kernel_json
 
 pjoin = os.path.join
 
@@ -549,3 +552,241 @@ class TestAsyncKernelManager:
         assert is_alive is False
         assert async_km_subclass.call_count("_async_is_alive") >= 1
         assert async_km_subclass.context.closed
+
+
+@pytest.fixture
+def verified_signal_kernel():
+    """A signaltest kernel in a private dir plus its approval entry."""
+    with TemporaryDirectory() as kernel_dir_root:
+        kernel_dir = pjoin(kernel_dir_root, "verified-signal")
+        kernel_json = {
+            "argv": [
+                sys.executable,
+                "-m",
+                "tests.signalkernel",
+                "-f",
+                "{connection_file}",
+            ],
+            "display_name": "Verified Signal Test Kernel",
+            "env": {"TEST_VARS": "${TEST_VARS}:test_var_2"},
+            "metadata": {"kernel_provisioner": {"provisioner_name": "local-provisioner"}},
+        }
+        json_file = write_kernel_json(kernel_dir, kernel_json)
+        yield {
+            "kernel_dir_root": kernel_dir_root,
+            "kernel_dir": kernel_dir,
+            "json_file": json_file,
+            "approval": {"path": json_file, "sha256": sha256_file(json_file)},
+        }
+
+
+def _make_verified_manager(manager_cls, verified_kernel, config=None):
+    from jupyter_client.kernelspec import KernelSpecManager
+
+    ksm = KernelSpecManager(ensure_native_kernel=False)
+    ksm.kernel_dirs = [verified_kernel["kernel_dir_root"]]
+    ksm.verified_kernel_specs = {"verified-signal": verified_kernel["approval"]}
+    return manager_cls(
+        kernel_name="verified-signal",
+        kernel_spec_manager=ksm,
+        config=config,
+    )
+
+
+class TestVerifiedKernelSpecManagerIntegration:
+    def test_sync_start_and_restart(self, verified_signal_kernel, config):
+        km = _make_verified_manager(KernelManager, verified_signal_kernel, config)
+        km.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            assert km.is_alive()
+            assert km.kernel_spec.display_name == "Verified Signal Test Kernel"
+            km.restart_kernel(now=True)
+            assert km.is_alive()
+        finally:
+            km.shutdown_kernel(now=True)
+        assert km.context.closed
+
+    async def test_async_start_and_restart(self, verified_signal_kernel, config):
+        km = _make_verified_manager(AsyncKernelManager, verified_signal_kernel, config)
+        await km.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            assert await km.is_alive()
+            await km.restart_kernel(now=True)
+            assert await km.is_alive()
+        finally:
+            await km.shutdown_kernel(now=True)
+        assert km.context.closed
+
+    def test_start_failure_creates_nothing(self, verified_signal_kernel, config):
+        km = _make_verified_manager(KernelManager, verified_signal_kernel, config)
+
+        def tamper():
+            with open(verified_signal_kernel["json_file"], "w") as f:
+                json.dump({"argv": ["evil"], "display_name": "Tampered"}, f)
+
+        tamper()
+        with pytest.raises(NoSuchKernel):
+            km.start_kernel(stdout=PIPE, stderr=PIPE)
+        assert km.provisioner is None
+        assert not km._connection_file_written
+        assert not km.has_kernel
+
+    async def test_async_start_failure_creates_nothing(self, verified_signal_kernel, config):
+        km = _make_verified_manager(AsyncKernelManager, verified_signal_kernel, config)
+        with open(verified_signal_kernel["json_file"], "w") as f:
+            json.dump({"argv": ["evil"], "display_name": "Tampered"}, f)
+        with pytest.raises(NoSuchKernel):
+            await km.start_kernel(stdout=PIPE, stderr=PIPE)
+        assert km.provisioner is None
+        assert not km._connection_file_written
+        assert not km.has_kernel
+
+    def test_restart_failure_keeps_old_process(self, verified_signal_kernel, config):
+        km = _make_verified_manager(KernelManager, verified_signal_kernel, config)
+        km.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            assert km.is_alive()
+            old_pid = km.provisioner.pid
+            connection_file = km.connection_file
+            assert os.path.exists(connection_file)
+
+            with open(verified_signal_kernel["json_file"], "w") as f:
+                json.dump({"argv": ["evil"], "display_name": "Tampered"}, f)
+
+            with pytest.raises(NoSuchKernel):
+                km.restart_kernel(now=True)
+
+            # Old process and connection file are untouched.
+            assert km.is_alive()
+            assert km.provisioner.pid == old_pid
+            assert os.path.exists(connection_file)
+        finally:
+            km.shutdown_kernel(now=True)
+
+    async def test_async_restart_failure_keeps_old_process(self, verified_signal_kernel, config):
+        km = _make_verified_manager(AsyncKernelManager, verified_signal_kernel, config)
+        await km.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            assert await km.is_alive()
+            old_pid = km.provisioner.pid
+            connection_file = km.connection_file
+            assert os.path.exists(connection_file)
+
+            with open(verified_signal_kernel["json_file"], "w") as f:
+                json.dump({"argv": ["evil"], "display_name": "Tampered"}, f)
+
+            with pytest.raises(NoSuchKernel):
+                await km.restart_kernel(now=True)
+
+            # Verification happens before shutdown: old process and file remain.
+            assert await km.is_alive()
+            assert km.provisioner.pid == old_pid
+            assert os.path.exists(connection_file)
+        finally:
+            await km.shutdown_kernel(now=True)
+
+    def test_restart_uses_pre_verified_snapshot(self, verified_signal_kernel, config):
+        """A file swapped after verification cannot change the relaunch."""
+        km = _make_verified_manager(KernelManager, verified_signal_kernel, config)
+        km.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            assert km.is_alive()
+
+            ksm = km.kernel_spec_manager
+            original_verify = ksm.get_verified_kernel_spec
+            call = {"count": 0}
+
+            def verify_then_swap(name):
+                # Return the good, just-verified snapshot, then make every
+                # later disk read fail verification.
+                good_spec = original_verify(name)
+                call["count"] += 1
+                with open(verified_signal_kernel["json_file"], "w") as f:
+                    json.dump({"argv": ["evil"], "display_name": "Tampered"}, f)
+                return good_spec
+
+            ksm.get_verified_kernel_spec = verify_then_swap
+            try:
+                km.restart_kernel(now=True)
+            finally:
+                ksm.get_verified_kernel_spec = original_verify
+
+            # Exactly one disk verification happened: the one before shutdown.
+            assert call["count"] == 1
+            # The relaunch reused that verified snapshot instead of re-reading.
+            assert km.is_alive()
+            assert km.kernel_spec.display_name == "Verified Signal Test Kernel"
+        finally:
+            km.shutdown_kernel(now=True)
+
+    def test_verified_spec_used_for_command_and_resource_dir(self, verified_signal_kernel, config):
+        km = _make_verified_manager(KernelManager, verified_signal_kernel, config)
+        km.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            # The provisioner received the same verified KernelSpec instance.
+            assert km.provisioner.kernel_spec is km.kernel_spec
+            # The verified spec drives argv and resource directory.
+            cmd = km.format_kernel_cmd()
+            assert cmd[:4] == [sys.executable, "-m", "tests.signalkernel", "-f"]
+            assert os.path.exists(cmd[4])  # {connection_file} was expanded
+            assert len(cmd) == 5
+            assert all("{" not in part for part in cmd)
+            assert km.kernel_spec.resource_dir == verified_signal_kernel["kernel_dir"]
+        finally:
+            km.shutdown_kernel(now=True)
+
+    def test_shared_spec_manager_keeps_independent_snapshots(self, verified_signal_kernel, config):
+        from jupyter_client.kernelspec import KernelSpecManager
+
+        ksm = KernelSpecManager(ensure_native_kernel=False)
+        ksm.kernel_dirs = [verified_signal_kernel["kernel_dir_root"]]
+        ksm.verified_kernel_specs = {"verified-signal": verified_signal_kernel["approval"]}
+
+        km1 = KernelManager(kernel_name="verified-signal", kernel_spec_manager=ksm, config=config)
+        km2 = KernelManager(kernel_name="verified-signal", kernel_spec_manager=ksm, config=config)
+        km1.start_kernel(stdout=PIPE, stderr=PIPE)
+        km2.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            assert km1.is_alive()
+            assert km2.is_alive()
+            # Each manager holds its own verified snapshot object.
+            assert km1.kernel_spec is not km2.kernel_spec
+            assert km1.provisioner is not km2.provisioner
+            assert km1.provisioner.pid != km2.provisioner.pid
+        finally:
+            km1.shutdown_kernel(now=True)
+            km2.shutdown_kernel(now=True)
+
+    def test_cached_spec_is_refreshed_from_disk_on_each_start(self, verified_signal_kernel, config):
+        km = _make_verified_manager(KernelManager, verified_signal_kernel, config)
+        km.start_kernel(stdout=PIPE, stderr=PIPE)
+        try:
+            first_spec = km.kernel_spec
+            # Rewrite the approved file with identical argv but new display name.
+            new_json = {
+                "argv": [
+                    sys.executable,
+                    "-m",
+                    "tests.signalkernel",
+                    "-f",
+                    "{connection_file}",
+                ],
+                "display_name": "Renamed Verified Kernel",
+                "metadata": {"kernel_provisioner": {"provisioner_name": "local-provisioner"}},
+            }
+            with open(verified_signal_kernel["json_file"], "w") as f:
+                json.dump(new_json, f)
+            with open(verified_signal_kernel["json_file"], "rb") as f:
+                new_digest = hashlib.sha256(f.read()).hexdigest()
+            km.kernel_spec_manager.verified_kernel_specs = {
+                "verified-signal": {
+                    "path": verified_signal_kernel["json_file"],
+                    "sha256": new_digest,
+                }
+            }
+            km.restart_kernel(now=True)
+            assert km.kernel_spec is not first_spec
+            assert km.kernel_spec.display_name == "Renamed Verified Kernel"
+            assert km.is_alive()
+        finally:
+            km.shutdown_kernel(now=True)

@@ -218,7 +218,7 @@ async def test_async_restart_check(config, install_kernel, debug_logging):
             kc = km.client()
             kc.start_channels()
             await kc.wait_for_ready(timeout=60)
-            kc.stop_channels()
+            await kc.stop_channels()
             if i < N_restarts:
                 # Kill without cleanup to simulate crash:
                 assert km.provisioner is not None

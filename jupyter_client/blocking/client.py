@@ -11,7 +11,7 @@ import typing as t
 
 from traitlets import Type
 
-from ..channels import HBChannel, ZMQSocketChannel
+from ..channels import HBChannel, ReplyRoutingZMQSocketChannel, ZMQSocketChannel
 from ..client import KernelClient, reqrep
 from ..utils import run_sync
 
@@ -48,12 +48,14 @@ class BlockingKernelClient(KernelClient):
 
     wait_for_ready = run_sync(KernelClient._async_wait_for_ready)
 
-    # The classes to use for the various channels
-    shell_channel_class = Type(ZMQSocketChannel)  # type:ignore[assignment]
+    # The classes to use for the various channels.
+    # shell and control route reply=True waits so that they can be mixed with
+    # direct get_msg() reads without losing messages.
+    shell_channel_class = Type(ReplyRoutingZMQSocketChannel)  # type:ignore[assignment]
     iopub_channel_class = Type(ZMQSocketChannel)  # type:ignore[assignment]
     stdin_channel_class = Type(ZMQSocketChannel)  # type:ignore[assignment]
     hb_channel_class = Type(HBChannel)  # type:ignore[assignment]
-    control_channel_class = Type(ZMQSocketChannel)  # type:ignore[assignment]
+    control_channel_class = Type(ReplyRoutingZMQSocketChannel)  # type:ignore[assignment]
 
     _recv_reply = run_sync(KernelClient._async_recv_reply)
 

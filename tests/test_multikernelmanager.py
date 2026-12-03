@@ -670,7 +670,7 @@ class TestAsyncKernelManager(AsyncTestCase):
                 break
             await asyncio.sleep(0.1)
 
-        client.stop_channels()
+        await client.stop_channels()
         stream.close()
         await km.shutdown_kernel(now=True)
         km.context.destroy(linger=0)

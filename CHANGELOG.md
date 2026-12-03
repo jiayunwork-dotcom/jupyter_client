@@ -6,6 +6,20 @@
 
 ### Enhancements made
 
+- Shell and control channels of `BlockingKernelClient` and `AsyncKernelClient`
+  now route messages between `reply=True` waits and direct reads. A reply wait
+  owns the reply matching its `parent_header.msg_id` until it returns, so
+  concurrent waits receive out-of-order replies exactly once while every
+  other message stays available, in arrival order, through
+  `get_shell_msg`/`get_control_msg` and the channel `get_msg`/`get_msgs`
+  methods. `msg_ready()` reflects the same directly readable range without
+  consuming anything. Reply-wait timeouts (measured from the start of the
+  wait, `None` meaning unlimited) raise `TimeoutError` while direct-read
+  timeouts keep raising `queue.Empty`; a reply that arrives after a timeout
+  or cancellation is left for direct reading. `stop_channels()` ends pending
+  waits and blocked reads with `RuntimeError`, and the next
+  `start_channels()` begins with empty waiter and message state. IOPub,
+  stdin and signature verification are unchanged.
 - Add optional `Session(buffer_auth=True)` to include the binary message
   buffers in the HMAC signature. When enabled (which requires a non-empty
   key), the signature binds the four serialized fields together with each

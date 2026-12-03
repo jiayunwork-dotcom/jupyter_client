@@ -16,6 +16,7 @@ with Jupyter kernels.
    :caption: User Documentation
 
    messaging
+   client-messages
 
 .. toctree::
    :maxdepth: 2

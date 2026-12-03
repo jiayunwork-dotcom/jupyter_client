@@ -4,12 +4,17 @@
 # Distributed under the terms of the Modified BSD License.
 from __future__ import annotations
 
+import asyncio
 import typing as t
 
 import zmq.asyncio
 from traitlets import Instance, Type
 
-from ..channels import AsyncZMQSocketChannel, HBChannel
+from ..channels import (
+    AsyncReplyRoutingZMQSocketChannel,
+    AsyncZMQSocketChannel,
+    HBChannel,
+)
 from ..client import KernelClient, reqrep
 
 
@@ -51,12 +56,28 @@ class AsyncKernelClient(KernelClient):
 
     wait_for_ready = KernelClient._async_wait_for_ready
 
-    # The classes to use for the various channels
-    shell_channel_class = Type(AsyncZMQSocketChannel)  # type:ignore[assignment]
+    def stop_channels(self) -> t.Any:
+        """Stop the channels.
+
+        Awaitable when called inside a running event loop (the usual case
+        for :class:`AsyncKernelClient`); when called from plain synchronous
+        code it performs the shutdown immediately and returns ``None``, so
+        existing ``kc.stop_channels()`` callers keep working.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return self._sync_stop_channels()
+        return self._async_stop_channels()
+
+    # The classes to use for the various channels.
+    # shell and control route reply=True waits so that they can be mixed with
+    # direct get_msg() reads without losing messages.
+    shell_channel_class = Type(AsyncReplyRoutingZMQSocketChannel)  # type:ignore[assignment]
     iopub_channel_class = Type(AsyncZMQSocketChannel)  # type:ignore[assignment]
     stdin_channel_class = Type(AsyncZMQSocketChannel)  # type:ignore[assignment]
     hb_channel_class = Type(HBChannel)  # type:ignore[assignment]
-    control_channel_class = Type(AsyncZMQSocketChannel)  # type:ignore[assignment]
+    control_channel_class = Type(AsyncReplyRoutingZMQSocketChannel)  # type:ignore[assignment]
 
     _recv_reply = KernelClient._async_recv_reply
 

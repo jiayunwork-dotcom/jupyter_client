@@ -151,7 +151,7 @@ class TestKernelManagerShutDownGracefully:
         assert km._shutdown_status == _ShutdownStatus.Unset
         assert await km.is_alive()
         # kc.execute("1")
-        kc.stop_channels()
+        await kc.stop_channels()
         await km.shutdown_kernel()
 
         if expected == _ShutdownStatus.ShutdownRequest:

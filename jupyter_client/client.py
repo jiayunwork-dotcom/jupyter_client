@@ -217,24 +217,16 @@ class KernelClient(ConnectionFileMixin):
     async def _async_recv_reply(
         self, msg_id: str, timeout: float | None = None, channel: str = "shell"
     ) -> t.Dict[str, t.Any]:
-        """Receive and return the reply for a given request"""
-        if timeout is not None:
-            deadline = time.monotonic() + timeout
-        while True:
-            if timeout is not None:
-                timeout = max(0, deadline - time.monotonic())
-            try:
-                if channel == "control":
-                    reply = await self._async_get_control_msg(timeout=timeout)
-                else:
-                    reply = await self._async_get_shell_msg(timeout=timeout)
-            except Empty as e:
-                msg = "Timeout waiting for reply"
-                raise TimeoutError(msg) from e
-            if reply["parent_header"].get("msg_id") != msg_id:
-                # not my reply, someone may have forgotten to retrieve theirs
-                continue
-            return reply
+        """Receive and return the reply for a given request.
+
+        The reply is claimed on the given channel until this wait returns.
+        Other messages arriving on the same channel in the meantime remain
+        readable through the regular ``get_[channel]_msg`` interface, and the
+        timeout is measured from the start of the wait.
+        """
+        if channel == "control":
+            return await ensure_async(self.control_channel.get_reply(msg_id, timeout=timeout))
+        return await ensure_async(self.shell_channel.get_reply(msg_id, timeout=timeout))
 
     async def _stdin_hook_default(self, msg: t.Dict[str, t.Any]) -> None:
         """Handle an input request"""
@@ -318,24 +310,84 @@ class KernelClient(ConnectionFileMixin):
         if control:
             self.control_channel.start()
 
-    def stop_channels(self) -> None:
-        """Stops all the running channels for this kernel.
+    def _sync_stop_channel(self, channel: t.Any) -> None:
+        """Stop one channel synchronously."""
+        if channel.is_alive():
+            channel.stop()
 
-        This stops their event loops and joins their threads.
+    def _sync_stop_channels(self) -> None:
+        """Synchronous shutdown used when no event loop is available.
+
+        Mirrors :meth:`_async_stop_channels` but never awaits: asynchronous
+        channels schedule their own pump teardown onto their loop.
         """
-        if self.shell_channel.is_alive():
-            self.shell_channel.stop()
-        if self.iopub_channel.is_alive():
-            self.iopub_channel.stop()
-        if self.stdin_channel.is_alive():
-            self.stdin_channel.stop()
-        if self.hb_channel.is_alive():
-            self.hb_channel.stop()
-        if self.control_channel.is_alive():
-            self.control_channel.stop()
+        self._sync_stop_channel(self.shell_channel)
+        self._sync_stop_channel(self.iopub_channel)
+        self._sync_stop_channel(self.stdin_channel)
+        self._sync_stop_channel(self.hb_channel)
+        self._sync_stop_channel(self.control_channel)
+
+        self._shell_channel = None
+        self._iopub_channel = None
+        self._stdin_channel = None
+        self._hb_channel = None
+        self._control_channel = None
 
         if self._created_context and not self.context.closed:
             self.context.destroy(linger=100)
+
+        if self._created_context and self.context.closed:
+            self.context = self._context_default()
+
+    async def _async_stop_channel(self, channel: t.Any) -> None:
+        """Stop one channel, awaiting an asynchronous stop when available."""
+        if not channel.is_alive():
+            return
+        aclose = getattr(channel, "aclose", None)
+        if aclose is not None:
+            await aclose()
+        else:
+            channel.stop()
+
+    async def _async_stop_channels(self) -> None:
+        """Asynchronous counterpart of :meth:`stop_channels`.
+
+        Required so the async client can await the pump tasks of the
+        reply-routing channels instead of leaving them pending.
+        """
+        await self._async_stop_channel(self.shell_channel)
+        await self._async_stop_channel(self.iopub_channel)
+        await self._async_stop_channel(self.stdin_channel)
+        await self._async_stop_channel(self.hb_channel)
+        await self._async_stop_channel(self.control_channel)
+
+        # discard the stopped channels; the channel properties lazily create
+        # new ones on the next start_channels(), with no waits or messages
+        # carried over from the previous run
+        self._shell_channel = None
+        self._iopub_channel = None
+        self._stdin_channel = None
+        self._hb_channel = None
+        self._control_channel = None
+
+        if self._created_context and not self.context.closed:
+            self.context.destroy(linger=100)
+
+        # a destroyed zmq context can never open new sockets; replace an
+        # owned, destroyed context so start_channels() works again
+        if self._created_context and self.context.closed:
+            self.context = self._context_default()
+
+    def stop_channels(self) -> None:
+        """Stops all the running channels for this kernel.
+
+        This stops their event loops and joins their threads. Any call still
+        waiting for a reply or blocked on a direct read ends with
+        :class:`RuntimeError`. Channel objects are discarded so that the next
+        :meth:`start_channels` creates fresh channels with empty reply-wait
+        and message state.
+        """
+        self._sync_stop_channels()
 
     @property
     def channels_running(self) -> bool:
